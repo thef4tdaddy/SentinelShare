@@ -21,7 +21,7 @@ class TestImapService:
         )
 
         assert result == mock_mail
-        mock_imap.assert_called_once_with("imap.test.com", 993)
+        mock_imap.assert_called_once_with("imap.test.com", 993, timeout=30)
         mock_mail.login.assert_called_once_with("user@test.com", "password")
 
     @patch("backend.services.imap_service.imaplib.IMAP4_SSL")

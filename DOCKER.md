@@ -242,3 +242,38 @@ docker run -d \
 ```
 
 Note: This method doesn't include PostgreSQL. You'll need to provide your own database or use SQLite.
+
+### Low-memory SQLite deployment and Uptime Kuma
+
+Run a single app container using `docker-compose.sqlite.yml`. The app process
+hosts the dashboard, scheduler and HTTP heartbeat. In a fresh deployment, set
+these values in the project’s `.env` before starting it:
+
+```dotenv
+DATABASE_URL=sqlite:////app/data/sentinelshare.db
+POLL_INTERVAL=5
+```
+
+The Compose file mounts `./data` at `/app/data`. On an existing deployment,
+preserve the original database and encryption key before changing its path.
+For a new install, generate a Fernet-compatible SECRET_KEY once with
+`python3 -c 'import secrets; print(secrets.token_urlsafe(32) + "=")'`.
+Run `docker compose -f docker-compose.sqlite.yml up -d --build`.
+
+Add two **HTTP(s)** monitors in Kuma using the address Kuma can reach, such as
+`http://NAS-LAN-IP:8000`. Use a 60-second interval, two retries, and HTTP 200
+as the accepted status. Attach your preferred notification channel to each.
+
+| Path | Meaning |
+| --- | --- |
+| `/api/health` | The dashboard process can answer requests. |
+| `/api/health/mail` | The most recent finished poll succeeded and is at most three polling intervals old. |
+
+The mail monitor returns 503 before the first poll, after a failed poll, when
+the database is unavailable, or when polling goes stale. Empty inboxes count
+as successful scans. At five-minute polling, freshness expires after 15 minutes.
+The response contains only a status label. A later healthy poll clears the alarm.
+Failed deliveries remain visible in dashboard history and require separate handling.
+
+Check real container memory during a poll using `docker stats sentinelshare-app`.
+Large individual messages can still raise peak memory use.

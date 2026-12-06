@@ -3,7 +3,8 @@ import traceback
 from datetime import datetime, timedelta, timezone
 
 from apscheduler.schedulers.background import BackgroundScheduler  # type: ignore
-from sqlmodel import Session, select
+from sqlalchemy import or_, update
+from sqlmodel import Session, col, select
 
 from backend.database import engine
 from backend.models import GlobalSettings, ProcessedEmail, ProcessingRun
@@ -109,120 +110,50 @@ def process_emails():
     except Exception:
         pass  # If DB check fails, proceed cautiously
 
-    all_emails = []
+    emails_checked = 0
     emails_processed_count = 0
     emails_forwarded_count = 0
     error_occurred = False
     error_msg = None
 
-    try:
-        # 1. Fetch from all configured accounts using centralized logic
-        accounts = EmailService.get_all_accounts()
-        if accounts:
-            print(f"👥 Processing {len(accounts)} accounts...")
-            for i, acc in enumerate(accounts):
-                user = acc.get("email")
-                pwd = acc.get("password")
-                server = acc.get("imap_server", "imap.gmail.com")
-                port = acc.get("imap_port", 993)
-                auth_method = acc.get("auth_method", "password")
-                account_id = acc.get("account_id")
+    def mailbox_messages():
+        nonlocal error_occurred, error_msg
+        configuration_errors: list[str] = []
+        accounts = EmailService.get_all_accounts(errors=configuration_errors)
+        if configuration_errors:
+            error_occurred = True
+            error_msg = configuration_errors[0]
+        if not accounts:
+            error_occurred = True
+            error_msg = "No email accounts configured"
+        for i, account in enumerate(accounts, 1):
+            try:
+                user = account["email"]
+                method = account.get("auth_method", "password")
+                token = None
+                if method == "oauth2":
+                    import asyncio
 
-                if user:
-                    # Avoid logging potentially tainted auth_method value directly
-                    auth_label = (
-                        "OAuth2"
-                        if auth_method == "oauth2" and account_id
-                        else "password"
+                    token = asyncio.run(
+                        EmailService._get_oauth2_access_token(account["account_id"])
                     )
-                    print(f"   Scanning account #{i+1} ({auth_label} auth)...")
-                    try:
-                        if auth_method == "oauth2" and account_id:
-                            # OAuth2 account - need to refresh token
-                            import asyncio
+                    if not token:
+                        raise ConnectionError("OAuth2 refresh failed")
+                for message in EmailService.iter_recent_emails(
+                    user,
+                    account.get("password"),
+                    account.get("imap_server", "imap.gmail.com"),
+                    imap_port=account.get("imap_port", 993),
+                    auth_method=method,
+                    access_token=token,
+                ):
+                    message["account_email"] = user
+                    yield message
+            except Exception as exc:
+                error_occurred = True
+                error_msg = f"Error scanning account #{i}: Connection failed ({type(exc).__name__})"
 
-                            from backend.database import engine as db_engine
-                            from backend.models import EmailAccount
-                            from backend.services.oauth2_service import OAuth2Service
-
-                            with Session(db_engine) as session:
-                                oauth_account = session.get(EmailAccount, account_id)
-                                if oauth_account:
-                                    try:
-                                        access_token = asyncio.run(
-                                            OAuth2Service.ensure_valid_token(
-                                                session, oauth_account
-                                            )
-                                        )
-                                        if access_token:
-                                            fetched = EmailService.fetch_recent_emails(
-                                                username=user,
-                                                password=None,
-                                                imap_server=server,
-                                                imap_port=port,
-                                                auth_method="oauth2",
-                                                access_token=access_token,
-                                            )
-                                            # Tag each email with the source account
-                                            for email_data in fetched:
-                                                email_data["account_email"] = user
-                                            all_emails.extend(fetched)
-                                        else:
-                                            print(
-                                                f"❌ Failed to get OAuth2 token for account #{i+1}"
-                                            )
-                                            error_occurred = True
-                                            error_msg = f"Error scanning account #{i+1}: OAuth2 token refresh failed"
-                                    except Exception as oauth_err:
-                                        print(
-                                            f"❌ OAuth2 error for account #{i+1}: {type(oauth_err).__name__}"
-                                        )
-                                        error_occurred = True
-                                        error_msg = f"Error scanning account #{i+1}: OAuth2 error ({type(oauth_err).__name__})"
-                                else:
-                                    print(
-                                        f"❌ OAuth2 account not found in database for account #{i+1}"
-                                    )
-                        elif pwd:
-                            # Password-based account
-                            fetched = EmailService.fetch_recent_emails(
-                                user, pwd, server, imap_port=port
-                            )
-                            # Tag each email with the source account
-                            for email_data in fetched:
-                                email_data["account_email"] = user
-                            all_emails.extend(fetched)
-                        else:
-                            print(
-                                f"⚠️ Skipping account #{i+1}: No credentials available"
-                            )
-                    except Exception as e:
-                        # CodeQL: Avoid logging full exception as it may contain credentials
-                        print(f"❌ Error processing account #{i+1}: {type(e).__name__}")
-                        error_occurred = True
-                        error_msg = f"Error scanning account #{i+1}: Connection failed ({type(e).__name__})"
-        else:
-            print("⚠️ No email accounts configured.")
-
-        emails = all_emails
-
-        if not emails:
-            print("📭 No new emails.")
-            # Update the processing run with zero emails
-            with Session(engine) as session:
-                run = session.get(ProcessingRun, run_id)
-                if run:
-                    run.completed_at = datetime.now(timezone.utc)
-                    run.emails_checked = 0
-                    run.emails_processed = 0
-                    run.emails_forwarded = 0
-                    # Preserve error status if there was an error during processing
-                    run.status = "error" if error_occurred else "completed"
-                    run.error_message = error_msg if error_occurred else None
-                    session.add(run)
-                    session.commit()
-            return
-
+    try:
         with Session(engine) as session:
             # Check target email (Wife)
             target_email = os.environ.get("WIFE_EMAIL")
@@ -233,7 +164,7 @@ def process_emails():
                 run = session.get(ProcessingRun, run_id)
                 if run:
                     run.completed_at = datetime.now(timezone.utc)
-                    run.emails_checked = len(emails)
+                    run.emails_checked = emails_checked
                     run.emails_processed = 0
                     run.emails_forwarded = 0
                     run.status = "error"
@@ -251,7 +182,8 @@ def process_emails():
                 ).all()
             )
 
-            for email_data in emails:
+            for email_data in mailbox_messages():
+                emails_checked += 1
                 try:
                     # Check if already processed (deduplication by Message-ID OR Content Hash)
                     msg_id = email_data.get("message_id")
@@ -350,6 +282,9 @@ def process_emails():
                         reason = "Detected as receipt" if success else "SMTP Error"
                         if success:
                             emails_forwarded_count += 1
+                        else:
+                            error_occurred = True
+                            error_msg = "SMTP delivery failed"
 
                     # Save to DB
                     processed = ProcessedEmail(
@@ -391,7 +326,7 @@ def process_emails():
             run = session.get(ProcessingRun, run_id)
             if run:
                 run.completed_at = datetime.now(timezone.utc)
-                run.emails_checked = len(emails)
+                run.emails_checked = emails_checked
                 run.emails_processed = emails_processed_count
                 run.emails_forwarded = emails_forwarded_count
                 run.status = "error" if error_occurred else "completed"
@@ -399,7 +334,8 @@ def process_emails():
                 session.add(run)
 
                 # Run rule promotion logic
-                LearningService.auto_promote_rules(session)
+                if emails_checked:
+                    LearningService.auto_promote_rules(session)
 
                 session.commit()
 
@@ -432,21 +368,18 @@ def cleanup_expired_emails():
     try:
         with Session(engine) as session:
             now = datetime.now(timezone.utc)
-            expired_emails = session.exec(
-                select(ProcessedEmail).where(ProcessedEmail.retention_expires_at < now)  # type: ignore
-            ).all()
-
-            count = 0
-            for email in expired_emails:
-                if email.encrypted_body or email.encrypted_html:
-                    email.encrypted_body = None
-                    email.encrypted_html = None
-                    session.add(email)
-                    count += 1
-
+            session.execute(
+                update(ProcessedEmail)
+                .where(
+                    col(ProcessedEmail.retention_expires_at) < now,
+                    or_(
+                        col(ProcessedEmail.encrypted_body).is_not(None),
+                        col(ProcessedEmail.encrypted_html).is_not(None),
+                    ),
+                )
+                .values(encrypted_body=None, encrypted_html=None)
+            )
             session.commit()
-            if count > 0:
-                print(f"✅ Cleaned up {count} expired email bodies.")
     except Exception as e:
         print(f"❌ Error during cleanup: {type(e).__name__}")
 

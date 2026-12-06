@@ -6,6 +6,7 @@ echo "Starting SentinelShare..."
 # Run database migrations
 echo "Running database migrations..."
 alembic upgrade head
+export SENTINEL_MIGRATED=1
 
 # Start the application
 echo "Starting Uvicorn server..."

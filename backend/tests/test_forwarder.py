@@ -139,7 +139,7 @@ class TestEmailForwarder:
 
         assert result
         # Should use smtp.mail.me.com for iCloud
-        mock_smtp.assert_called_with("smtp.mail.me.com", 587)
+        mock_smtp.assert_called_with("smtp.mail.me.com", 587, timeout=30)
 
     @patch("backend.services.forwarder.smtplib.SMTP")
     @patch.dict(
@@ -224,7 +224,7 @@ class TestEmailForwarder:
 
         assert result
         # Should infer smtp.custom.com from imap.custom.com
-        mock_smtp.assert_called_with("smtp.custom.com", 587)
+        mock_smtp.assert_called_with("smtp.custom.com", 587, timeout=30)
 
     @patch("backend.services.forwarder.smtplib.SMTP")
     @patch.dict(
