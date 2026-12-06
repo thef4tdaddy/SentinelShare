@@ -1,4 +1,5 @@
 import os
+from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -18,7 +19,7 @@ from backend.services.scheduler import start_scheduler, stop_scheduler
 async def lifespan(app: FastAPI):
     # Startup
     # 1. Run Alembic Migrations (Handles legacy DB stamping + new upgrades)
-    if not os.environ.get("TESTING"):
+    if not os.environ.get("TESTING") and os.environ.get("SENTINEL_MIGRATED") != "1":
         try:
             from backend.migration_utils import run_migrations
 
@@ -26,7 +27,7 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             print(f"Startup Migration Error: {e}")
     else:
-        print("Startup: Skipping migrations in test environment.")
+        print("Startup: Skipping in-process migrations.")
 
     # 2. Safety Check: Ensure all tables defined in models exist (handles missing migrations or dirty state)
     try:
@@ -56,7 +57,7 @@ async def auth_middleware(request: Request, call_next):
     # Allow public endpoints
     if (
         path.startswith("/api/auth")
-        or path in ["/api/health", "/health"]
+        or path in ["/api/health", "/api/health/mail", "/health"]
         or path.startswith("/assets")
         or path == "/"
         or path.startswith("/api/actions/quick")
@@ -102,6 +103,42 @@ app.add_middleware(
 
 
 # Mount API first
+@app.get("/api/health/mail")
+def mail_heartbeat():
+    """Report recent whole-poll success without exposing mailbox details."""
+    from sqlalchemy.exc import SQLAlchemyError
+    from sqlmodel import Session, col, select
+
+    from backend.database import engine
+    from backend.models import ProcessingRun
+
+    try:
+        with Session(engine) as session:
+            last = session.exec(
+                select(ProcessingRun.status, ProcessingRun.completed_at)
+                .where(col(ProcessingRun.status).in_(["completed", "error"]))
+                .order_by(col(ProcessingRun.id).desc())
+                .limit(1)
+            ).first()
+    except SQLAlchemyError:
+        return JSONResponse({"status": "database_unavailable"}, status_code=503)
+
+    if last is None or last[1] is None:
+        status = "awaiting_poll"
+    elif last[0] == "error":
+        status = "poll_failed"
+    else:
+        completed = last[1]
+        if completed.tzinfo is None:
+            completed = completed.replace(tzinfo=timezone.utc)
+        interval = int(os.environ.get("POLL_INTERVAL", "60"))
+        stale = datetime.now(timezone.utc) - completed > timedelta(minutes=3 * interval)
+        status = "stale" if stale else "healthy"
+    return JSONResponse(
+        {"status": status}, status_code=200 if status == "healthy" else 503
+    )
+
+
 @app.get("/api/health")
 def health_check():
     return {"status": "healthy"}

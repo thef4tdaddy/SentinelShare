@@ -39,7 +39,7 @@ class EmailService:
             return None
 
     @staticmethod
-    def get_all_accounts() -> list:
+    def get_all_accounts(*, errors: Optional[list[str]] = None) -> list:
         """
         Retrieves all configured email accounts from both database and environment variables.
         Database accounts take precedence. Handles both the legacy single-account setup
@@ -87,11 +87,15 @@ class EmailService:
                                 if decrypted_password:
                                     account_dict["password"] = decrypted_password
                                 else:
+                                    if errors is not None:
+                                        errors.append("Mailbox credential unavailable")
                                     logging.warning(
                                         f"Failed to decrypt password for {acc.email}, skipping"
                                     )
                                     continue
                             else:
+                                if errors is not None:
+                                    errors.append("Mailbox credential missing")
                                 logging.warning(
                                     f"No password found for password-based account {acc.email}, skipping"
                                 )
@@ -99,8 +103,12 @@ class EmailService:
 
                         all_accounts.append(account_dict)
                     except Exception as e:
+                        if errors is not None:
+                            errors.append("Invalid mailbox configuration")
                         logging.error(f"Failed to process account {acc.email}: {e}")
         except Exception as e:
+            if errors is not None:
+                errors.append("Mailbox database unavailable")
             logging.warning(f"Could not fetch accounts from database: {e}")
 
         # 2. Check Multi-Account Config (Environment)
@@ -118,6 +126,8 @@ class EmailService:
                     for acc in accounts:
                         email_val = acc.get("email")
                         pass_val = acc.get("password")
+                        if not (email_val and pass_val) and errors is not None:
+                            errors.append("Incomplete mailbox configuration")
                         if email_val and pass_val:
                             # Check if already added from DB
                             email_str = str(email_val).lower() if email_val else ""
@@ -134,7 +144,11 @@ class EmailService:
                                         ),
                                     }
                                 )
+                elif errors is not None:
+                    errors.append("Invalid EMAIL_ACCOUNTS configuration")
             except Exception as e:
+                if errors is not None:
+                    errors.append("Invalid EMAIL_ACCOUNTS configuration")
                 print(f"❌ Error parsing EMAIL_ACCOUNTS: {type(e).__name__}")
 
         # 3. Legacy / Primary Account Fallback
@@ -250,31 +264,35 @@ class EmailService:
         auth_method="password",
         access_token=None,
     ):
-        """
-        Fetch recent emails from an IMAP server.
+        """Return a list for dashboard and learning callers, including partial results."""
+        return list(
+            EmailService.iter_recent_emails(
+                username,
+                password,
+                imap_server,
+                imap_port,
+                search_criterion,
+                lookback_days,
+                auth_method,
+                access_token,
+                strict=False,
+            )
+        )
 
-        Args:
-            username: Email address to authenticate with
-            password: Password for authentication (required for password auth)
-            imap_server: IMAP server hostname (default: "imap.gmail.com")
-            imap_port: IMAP server port (default: 993)
-            search_criterion: Optional custom IMAP search criterion string.
-            lookback_days: Optional integer number of days to look back.
-                          If None, defaults to emails from the last N days,
-                          where N is set by EMAIL_LOOKBACK_DAYS env var (default: 3)
-            auth_method: "password" or "oauth2"
-            access_token: OAuth2 access token (required for oauth2 auth)
-
-        Returns:
-            List of email dictionaries containing message_id, subject, body,
-            html_body, from, date, reply_to, and account_email fields.
-            Returns empty list on error or if no credentials provided.
-        Environment Variables:
-            EMAIL_LOOKBACK_DAYS: Number of days to look back for emails (default: 3).
-                                Must be a positive integer.
-            EMAIL_BATCH_LIMIT: Maximum number of emails to fetch (default: 100).
-                             Prevents timeouts with large inboxes.
-        """
+    @staticmethod
+    def iter_recent_emails(
+        username,
+        password=None,
+        imap_server="imap.gmail.com",
+        imap_port=993,
+        search_criterion=None,
+        lookback_days=None,
+        auth_method="password",
+        access_token=None,
+        *,
+        strict=True,
+    ):
+        """Yield one parsed message at a time. Scheduled polls surface IMAP errors."""
         print("🔌 Connecting to IMAP server...")
 
         # Determine lookback days
@@ -298,18 +316,18 @@ class EmailService:
                 )
                 lookback_days = default_lookback_days
 
+        mail = None
         try:
             # Connect to the server using ImapService
             mail = ImapService.connect(
                 username, password, imap_server, imap_port, auth_method, access_token
             )
             if not mail:
-                return []
+                raise ConnectionError("IMAP connection failed")
 
             # Select inbox folder
             if not ImapService.select_folder(mail, "inbox"):
-                ImapService.close_and_logout(mail)
-                return []
+                raise ConnectionError("IMAP folder selection failed")
 
             custom_criterion_provided = search_criterion is not None
             if search_criterion is None:
@@ -325,8 +343,7 @@ class EmailService:
             email_ids = ImapService.search_messages(mail, search_criterion)
             if email_ids is None:
                 print("❌ No messages found!")
-                ImapService.close_and_logout(mail)
-                return []
+                raise ConnectionError("IMAP search failed")
 
             total_emails = len(email_ids)
 
@@ -364,7 +381,7 @@ class EmailService:
             else:
                 print(f"📬 Emails matching search criterion: {len(email_ids)}")
 
-            fetched_emails = []
+            incomplete = False
 
             for e_id in email_ids:
                 try:
@@ -377,17 +394,25 @@ class EmailService:
                         )
                         # Remove the 'raw' field from fetched emails (only needed for forwarding)
                         parsed_email.pop("raw", None)
-                        fetched_emails.append(parsed_email)
+                        del raw_email
+                        yield parsed_email
+                    else:
+                        incomplete = True
                 except Exception as e:
                     print(f"❌ Error fetching email {e_id}: {e}")
+                    incomplete = True
                     continue
 
-            ImapService.close_and_logout(mail)
-            return fetched_emails
+            if incomplete and strict:
+                raise ConnectionError("Incomplete mailbox scan")
 
         except Exception as e:
             print(f"❌ IMAP Connection Error: {type(e).__name__}")
-            return []
+            if strict:
+                raise
+        finally:
+            if mail is not None:
+                ImapService.close_and_logout(mail)
 
     @staticmethod
     def fetch_email_by_id(

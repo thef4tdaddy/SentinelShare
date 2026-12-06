@@ -284,7 +284,7 @@ class EmailForwarder:
         )
 
         try:
-            with smtplib.SMTP(smtp_server, smtp_port) as server:
+            with smtplib.SMTP(smtp_server, smtp_port, timeout=30) as server:
                 server.starttls()
                 server.login(sender_email, password)
                 server.send_message(msg)

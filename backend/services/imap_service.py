@@ -82,7 +82,7 @@ class ImapService:
                 return None
 
         try:
-            mail = imaplib.IMAP4_SSL(imap_server, imap_port)
+            mail = imaplib.IMAP4_SSL(imap_server, imap_port, timeout=30)
             ImapService._imap_login(
                 mail, username, password or "", auth_method, access_token
             )

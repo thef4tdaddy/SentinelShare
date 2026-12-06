@@ -30,19 +30,20 @@ def session_fixture():
 
 
 @pytest.fixture(name="engine")
-def engine_fixture():
+def engine_fixture(monkeypatch):
     engine = create_engine(
         "sqlite:///:memory:",
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
     SQLModel.metadata.create_all(engine)
+    monkeypatch.setattr("backend.database.engine", engine)
     return engine
 
 
 @patch.dict(os.environ, {"POLL_INTERVAL": "30", "WIFE_EMAIL": "wife@example.com"})
 @patch("backend.services.scheduler.engine")
-@patch("backend.services.scheduler.EmailService.fetch_recent_emails")
+@patch("backend.services.scheduler.EmailService.iter_recent_emails")
 def test_process_emails_creates_run_with_no_emails(
     mock_fetch, mock_engine_patch, engine
 ):
@@ -95,7 +96,7 @@ def test_process_emails_creates_run_with_no_emails(
     },
 )
 @patch("backend.services.scheduler.engine")
-@patch("backend.services.scheduler.EmailService.fetch_recent_emails")
+@patch("backend.services.scheduler.EmailService.iter_recent_emails")
 @patch("backend.services.scheduler.EmailForwarder.forward_email")
 @patch("backend.services.scheduler.ReceiptDetector.is_receipt")
 @patch("backend.services.scheduler.ReceiptDetector.categorize_receipt")
@@ -183,7 +184,7 @@ def test_start_scheduler_uses_poll_interval(mock_scheduler):
     },
 )
 @patch("backend.services.scheduler.engine")
-@patch("backend.services.scheduler.EmailService.fetch_recent_emails")
+@patch("backend.services.scheduler.EmailService.iter_recent_emails")
 def test_process_emails_records_error(mock_fetch, mock_engine_patch, engine):
     """Test that errors during processing are recorded in ProcessingRun"""
     # Use our test engine in the scheduler module
@@ -222,7 +223,7 @@ def test_process_emails_records_error(mock_fetch, mock_engine_patch, engine):
     },
 )
 @patch("backend.services.scheduler.engine")
-@patch("backend.services.scheduler.EmailService.fetch_recent_emails")
+@patch("backend.services.scheduler.EmailService.iter_recent_emails")
 @patch("backend.services.scheduler.EmailForwarder.forward_email")
 @patch("backend.services.scheduler.ReceiptDetector.is_receipt")
 @patch("backend.services.scheduler.ReceiptDetector.categorize_receipt")
@@ -448,7 +449,7 @@ def test_process_emails_no_accounts_configured(
             assert len(runs) == 1
             run = runs[0]
             assert run.emails_checked == 0
-            assert run.status == "completed"
+            assert run.status == "error"
     finally:
         # Restore original engine
         scheduler_module.engine = original_engine
@@ -465,7 +466,7 @@ def test_process_emails_no_accounts_configured(
     },
 )
 @patch("backend.services.scheduler.engine")
-@patch("backend.services.scheduler.EmailService.fetch_recent_emails")
+@patch("backend.services.scheduler.EmailService.iter_recent_emails")
 def test_process_emails_no_wife_email(mock_fetch, mock_engine_patch, engine):
     """Test that process_emails handles missing WIFE_EMAIL"""
     # Use our test engine in the scheduler module
@@ -499,7 +500,7 @@ def test_process_emails_no_wife_email(mock_fetch, mock_engine_patch, engine):
             assert run.status == "error"
             assert run.error_message is not None
             assert "WIFE_EMAIL not configured" in run.error_message
-            assert run.emails_checked == 1
+            assert run.emails_checked == 0
             assert run.emails_processed == 0
             assert run.emails_forwarded == 0
     finally:
@@ -518,7 +519,7 @@ def test_process_emails_no_wife_email(mock_fetch, mock_engine_patch, engine):
     },
 )
 @patch("backend.services.scheduler.engine")
-@patch("backend.services.scheduler.EmailService.fetch_recent_emails")
+@patch("backend.services.scheduler.EmailService.iter_recent_emails")
 @patch("backend.services.scheduler.EmailForwarder.forward_email")
 @patch("backend.services.scheduler.ReceiptDetector.is_receipt")
 @patch("backend.services.scheduler.ReceiptDetector.categorize_receipt")
@@ -584,7 +585,7 @@ def test_process_emails_duplicate_detection(
     },
 )
 @patch("backend.services.scheduler.engine")
-@patch("backend.services.scheduler.EmailService.fetch_recent_emails")
+@patch("backend.services.scheduler.EmailService.iter_recent_emails")
 @patch("backend.services.command_service.CommandService.is_command_email")
 @patch("backend.services.command_service.CommandService.process_command")
 @patch("backend.services.learning_service.LearningService.run_shadow_mode")
@@ -644,7 +645,7 @@ def test_process_emails_command_processing(
     },
 )
 @patch("backend.services.scheduler.engine")
-@patch("backend.services.scheduler.EmailService.fetch_recent_emails")
+@patch("backend.services.scheduler.EmailService.iter_recent_emails")
 @patch("backend.services.command_service.CommandService.is_command_email")
 @patch("backend.services.command_service.CommandService.process_command")
 @patch("backend.services.learning_service.LearningService.run_shadow_mode")
@@ -704,7 +705,7 @@ def test_process_emails_command_no_action(
     },
 )
 @patch("backend.services.scheduler.engine")
-@patch("backend.services.scheduler.EmailService.fetch_recent_emails")
+@patch("backend.services.scheduler.EmailService.iter_recent_emails")
 @patch("backend.services.scheduler.EmailForwarder.forward_email")
 @patch("backend.services.scheduler.ReceiptDetector.is_receipt")
 @patch("backend.services.scheduler.ReceiptDetector.categorize_receipt")
@@ -777,7 +778,7 @@ def test_process_emails_individual_error_handling(
     },
 )
 @patch("backend.services.scheduler.engine")
-@patch("backend.services.scheduler.EmailService.fetch_recent_emails")
+@patch("backend.services.scheduler.EmailService.iter_recent_emails")
 def test_process_emails_top_level_exception(mock_fetch, mock_engine_patch, engine):
     """Test that top-level exceptions are caught and recorded"""
     # Use our test engine in the scheduler module
@@ -959,7 +960,7 @@ def test_stop_scheduler(mock_scheduler):
     },
 )
 @patch("backend.services.scheduler.engine")
-@patch("backend.services.scheduler.EmailService.fetch_recent_emails")
+@patch("backend.services.scheduler.EmailService.iter_recent_emails")
 @patch("backend.services.scheduler.EmailForwarder.forward_email")
 @patch("backend.services.scheduler.ReceiptDetector.is_receipt")
 @patch("backend.services.scheduler.ReceiptDetector.categorize_receipt")
@@ -1041,7 +1042,7 @@ def test_process_emails_multiple_errors(
     },
 )
 @patch("backend.services.scheduler.engine")
-@patch("backend.services.scheduler.EmailService.fetch_recent_emails")
+@patch("backend.services.scheduler.EmailService.iter_recent_emails")
 @patch("backend.services.learning_service.LearningService.auto_promote_rules")
 def test_process_emails_outer_exception(
     mock_auto_promote,
@@ -1144,7 +1145,7 @@ def test_process_emails_scheduler_overlap_detection(mock_engine_patch, engine):
 )
 @patch("backend.services.scheduler.engine")
 @patch("backend.services.scheduler.EmailService.get_all_accounts")
-@patch("backend.services.scheduler.EmailService.fetch_recent_emails")
+@patch("backend.services.scheduler.EmailService.iter_recent_emails")
 @patch("backend.services.scheduler.Session")
 def test_process_emails_overlap_check_exception_handling(
     mock_session_class, mock_fetch, mock_get_accounts, mock_engine_patch, engine
